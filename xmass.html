@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>xmass</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #080b18; display: grid; place-items: center; overflow: hidden; }
+    canvas { max-width: 100vw; max-height: 100vh; aspect-ratio: 1080 / 960; background: #080b18; }
+  </style>
+</head>
+<body>
+<canvas id="c" width="1080" height="960"></canvas>
+<script>
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const W = 1080, H = 960, WATER_Y = 740, CX = 540, CY = 455;
+const BREAK = 2.25, STAR = 4.5, DURATION = 18.0;
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+class Scene {
+  constructor() {
+    const rng = mulberry32(42);
+    this.stars = Array.from({ length: 160 }, () => [
+      rng() * W, rng() * (WATER_Y - 60), 0.5 + rng() * 1.5, rng() * Math.PI * 2
+    ]);
+    this.buildings = [];
+    let x = 0;
+    while (x < W) {
+      const w = 28 + Math.floor(rng() * 38);
+      let h = 35 + Math.floor(rng() * 96);
+      if (x > 420 && x < 660) h = 25 + Math.floor(rng() * 41);
+      const wins = [];
+      const palette = ["#ffdc82", "#8cc8ff", "#ffaa78"];
+      for (let wy = WATER_Y - h + 8; wy < WATER_Y - 8; wy += 10) {
+        for (let wx = x + 6; wx < x + w - 6; wx += 9) {
+          if (rng() < 0.35) wins.push([wx, wy, palette[Math.floor(rng() * palette.length)]]);
+        }
+      }
+      this.buildings.push([x, WATER_Y - h, w, h, wins]);
+      x += w + 2 + Math.floor(rng() * 7);
+    }
+
+    const topY = 210, baseY = WATER_Y - 12, treeH = baseY - topY, tiers = 7;
+    this.treeNodes = [];
+    const greens = ["rgb(35,175,85)", "rgb(50,210,105)", "rgb(25,140,70)", "rgb(90,230,130)", "rgb(180,240,170)"];
+    for (let i = 0; i < 1600; i++) {
+      const tier = Math.floor(rng() * tiers);
+      const u0 = tier / tiers, u1 = Math.min(1, (tier + 1.35) / tiers);
+      const u = u0 + rng() * (u1 - u0);
+      const local = (u - u0) / (u1 - u0);
+      const maxR = (26 + u * 235) * (0.65 + 0.45 * local);
+      const ang = (rng() - 0.5) * Math.PI;
+      const r = Math.sin(ang) * maxR;
+      this.treeNodes.push([CX + r, topY + u * treeH + Math.abs(r) * 0.14, greens[Math.floor(rng() * greens.length)]]);
+    }
+
+    const ornColors = ["#ff3c4b", "#ffc832", "#46afff", "#ff6ed2", "#fff5c8"];
+    this.ornaments = Array.from({ length: 85 }, () => {
+      const u = 0.08 + rng() * 0.88;
+      const maxR = (22 + u * 220) * 0.88;
+      return {
+        x: CX + (rng() * 2 - 1) * maxR,
+        y: topY + u * treeH,
+        color: ornColors[Math.floor(rng() * ornColors.length)],
+        phase: rng() * Math.PI * 2,
+        r: 3.5 + rng() * 2
+      };
+    });
+
+    this.ribbons = [0, 1].map(idx => {
+      const pts = [];
+      for (let s = 0; s < 180; s++) {
+        const u = s / 179;
+        const theta = u * Math.PI * 2 * 3.2 + idx * Math.PI;
+        const maxR = 18 + u * 225;
+        pts.push([CX + Math.sin(theta) * maxR, topY + u * treeH + Math.cos(theta) * 14, Math.cos(theta) >= -0.25]);
+      }
+      return pts;
+    });
+
+    const giftSpecs = [
+      [-150, 34, 28, "#dc2d41", "#ffd750"],
+      [-105, 42, 36, "#2d82e6", "#ffffff"],
+      [-55, 30, 26, "#ebaf2d", "#d2283c"],
+      [45, 38, 34, "#aa3cd2", "#ffdc64"],
+      [95, 44, 38, "#e1374b", "#5ae68c"],
+      [148, 32, 28, "#32b982", "#fff0b4"]
+    ];
+    this.gifts = giftSpecs.map(([dx, w, h, box, rib]) => ({ x: CX + dx - w / 2, y: WATER_Y - h, w, h, box, rib }));
+
+    this.rng = rng;
+    this.sparks = [];
+    this.sideSparks = [];
+    this.fountain = [];
+    this.burstDone = false;
+    this.starDone = false;
+    this.sideTimer = 0;
+  }
+
+  burst() {
+    this.burstDone = true;
+    const pal = ["#ffe182", "#ff8c5a", "#78f0a0", "#82c8ff", "#fff5d2"];
+    for (let i = 0; i < 1600; i++) {
+      const ang = this.rng() * Math.PI * 2;
+      const spd = 30 + this.rng() * 280;
+      const [tx, ty] = this.treeNodes[i];
+      this.sparks.push({
+        x: CX, y: CY, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd,
+        tx, ty, color: pal[Math.floor(this.rng() * pal.length)], life: 4.0, max: 4.0
+      });
+    }
+  }
+
+  spawnSide(x, y, color) {
+    for (let i = 0; i < 160; i++) {
+      const ang = this.rng() * Math.PI * 2;
+      const spd = 25 + this.rng() * 140;
+      this.sideSparks.push({
+        x, y, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd,
+        color, life: 1.8, max: 1.8
+      });
+    }
+  }
+
+  update(t, dt) {
+    if (t > BREAK && !this.burstDone) this.burst();
+    const gather = t > 3.35 ? Math.min(1, (t - 3.35) / 1.1) : 0;
+    for (const p of this.sparks) {
+      if (gather > 0) {
+        const k = Math.min(1, gather * dt * 4.5);
+        p.x += (p.tx - p.x) * k;
+        p.y += (p.ty - p.y) * k;
+      } else {
+        p.vx *= Math.pow(0.965, dt * 60);
+        p.vy = p.vy * Math.pow(0.965, dt * 60) + 25 * dt;
+        p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+      }
+    }
+    if (t > STAR) {
+      if (!this.starDone) {
+        this.starDone = true;
+        this.spawnSide(230, 260, "#ff505f");
+        this.spawnSide(850, 250, "#ffd75a");
+      }
+      this.sideTimer += dt;
+      if (this.sideTimer > 1.35 && t < 14.5) {
+        this.sideTimer = 0;
+        const sx = this.rng() < 0.5 ? 140 + this.rng() * 180 : 760 + this.rng() * 180;
+        const sy = 190 + this.rng() * 170;
+        const cols = ["#ff5564", "#5aeb82", "#ffd75a", "#6ec3ff"];
+        this.spawnSide(sx, sy, cols[Math.floor(this.rng() * cols.length)]);
+      }
+      if (t < 14.5) {
+        for (let i = 0; i < 5; i++) {
+          const ang = -Math.PI * (0.12 + this.rng() * 0.76);
+          const spd = 70 + this.rng() * 140;
+          this.fountain.push({ x: CX, y: 210, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd, life: 1.5, max: 1.5 });
+        }
+      }
+    }
+    for (const list of [this.sideSparks, this.fountain]) {
+      for (const p of list) {
+        p.vx *= Math.pow(0.97, dt * 60);
+        p.vy = p.vy * Math.pow(0.97, dt * 60) + 95 * dt;
+        p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+      }
+    }
+    this.sideSparks = this.sideSparks.filter(p => p.life > 0);
+    this.fountain = this.fountain.filter(p => p.life > 0);
+  }
+
+  drawBanner(t) {
+    if (t <= STAR + 0.15) return;
+    const text = "MERRY CHRISMASS";
+    const progress = Math.min(1, (t - (STAR + 0.15)) / 1.1);
+    const pulse = 0.85 + 0.15 * Math.sin(t * 3.4);
+    const y = 108 - (1 - progress) * 18;
+
+    ctx.save();
+    ctx.globalAlpha = progress;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = 'italic 700 64px "Georgia", "Palatino Linotype", "Book Antiqua", serif';
+
+    // Subtle festive ribbon backing glow
+    const bgGrad = ctx.createRadialGradient(CX, y, 20, CX, y, 420);
+    bgGrad.addColorStop(0, "rgba(255, 210, 110, 0.22)");
+    bgGrad.addColorStop(0.55, "rgba(220, 55, 80, 0.10)");
+    bgGrad.addColorStop(1, "rgba(8, 11, 24, 0)");
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(CX - 460, y - 65, 920, 130);
+
+    // Shimmering gold-to-ivory metallic gradient
+    const shimmer = (Math.sin(t * 2.2) * 0.5 + 0.5) * 420;
+    const grad = ctx.createLinearGradient(CX - 360 + shimmer * 0.35, y - 24, CX + 360, y + 24);
+    grad.addColorStop(0, "#ffd269");
+    grad.addColorStop(0.35, "#fff8dc");
+    grad.addColorStop(0.65, "#f5b841");
+    grad.addColorStop(1, "#ffe8a3");
+
+    ctx.shadowColor = `rgba(255, 205, 95, ${0.85 * pulse})`;
+    ctx.shadowBlur = 26 * pulse;
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = "rgba(95, 16, 30, 0.85)";
+    ctx.strokeText(text, CX, y);
+
+    ctx.fillStyle = grad;
+    ctx.fillText(text, CX, y);
+
+    // Ornamental filigree lines flanking the phrase
+    const span = 295 * progress;
+    ctx.shadowBlur = 12;
+    ctx.strokeStyle = "rgba(255, 224, 130, 0.75)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(CX - span - 115, y + 36);
+    ctx.lineTo(CX - 45, y + 36);
+    ctx.moveTo(CX + 45, y + 36);
+    ctx.lineTo(CX + span + 115, y + 36);
+    ctx.stroke();
+
+    // Center diamond accent under text
+    ctx.fillStyle = "#ffe599";
+    ctx.beginPath();
+    ctx.moveTo(CX, y + 29);
+    ctx.lineTo(CX + 8, y + 36);
+    ctx.lineTo(CX, y + 43);
+    ctx.lineTo(CX - 8, y + 36);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  draw(t) {
+    ctx.fillStyle = "#080b18";
+    ctx.fillRect(0, 0, W, H);
+    for (const [sx, sy, r, ph] of this.stars) {
+      ctx.globalAlpha = 0.55 + 0.45 * Math.sin(t * 2.5 + ph);
+      ctx.fillStyle = "#dce6ff";
+      ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    for (const [bx, by, bw, bh, wins] of this.buildings) {
+      ctx.fillStyle = "#0e1426"; ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = "#1a2644"; ctx.strokeRect(bx, by, bw, bh);
+      for (const [wx, wy, col] of wins) { ctx.fillStyle = col; ctx.fillRect(wx, wy, 3, 4); }
+    }
+
+    if (t <= BREAK) {
+      const p = t / BREAK, eased = 1 - Math.pow(1 - p, 1.6);
+      const ry = WATER_Y - (WATER_Y - CY) * eased;
+      const rx = CX + Math.sin(t * 9) * 2.5;
+      ctx.fillStyle = "#fffadc";
+      ctx.beginPath(); ctx.arc(rx, ry, 4.5, 0, Math.PI * 2); ctx.fill();
+    }
+
+    for (const p of this.sparks) {
+      ctx.globalAlpha = p.tx ? 0.92 : Math.max(0, p.life / p.max);
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, 2.3, 0, Math.PI * 2); ctx.fill();
+    }
+    for (const p of this.sideSparks) {
+      ctx.globalAlpha = Math.max(0, p.life / p.max);
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, 2.2, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = "#ffe696";
+    for (const p of this.fountain) {
+      ctx.globalAlpha = Math.max(0, p.life / p.max);
+      ctx.beginPath(); ctx.arc(p.x, p.y, 2.0, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    if (t > STAR) {
+      const age = Math.min(1, (t - STAR) / 0.6);
+      for (const pts of this.ribbons) {
+        ctx.strokeStyle = "#ffdca0"; ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        pts.forEach(([x, y, f], i) => { if (f) (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); });
+        ctx.stroke();
+      }
+      for (const o of this.ornaments) {
+        const r = o.r * age * (0.75 + 0.45 * Math.sin(t * 6.5 + o.phase));
+        ctx.fillStyle = o.color;
+        ctx.beginPath(); ctx.arc(o.x, o.y, Math.max(1, r), 0, Math.PI * 2); ctx.fill();
+      }
+      const drop = Math.min(1, (t - STAR) / 0.7);
+      for (const g of this.gifts) {
+        const gy = g.y - (1 - drop) * 35;
+        ctx.fillStyle = g.box; ctx.fillRect(g.x, gy, g.w, g.h);
+        ctx.fillStyle = g.ribbon;
+        ctx.fillRect(g.x + g.w / 2 - 3, gy, 6, g.h);
+        ctx.fillRect(g.x, gy + g.h / 2 - 3, g.w, 6);
+      }
+      const beat = 0.5 + 0.5 * Math.sin(t * 6.5);
+      const sr = (22 + beat * 6) * age;
+      ctx.fillStyle = "#fff5be";
+      ctx.beginPath();
+      for (let i = 0; i < 10; i++) {
+        const ang = -Math.PI / 2 + i * (Math.PI / 5);
+        const rad = i % 2 === 0 ? sr : sr * 0.42;
+        const px = CX + Math.cos(ang) * rad, py = 210 + Math.sin(ang) * rad;
+        i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+      }
+      ctx.closePath(); ctx.fill();
+    }
+
+    this.drawBanner(t);
+
+    const wh = H - WATER_Y;
+    ctx.save();
+    ctx.globalAlpha = 0.35;
+    ctx.translate(0, WATER_Y + wh);
+    ctx.scale(1, -1);
+    ctx.drawImage(canvas, 0, WATER_Y - wh, W, wh, 0, 0, W, wh);
+    ctx.restore();
+    ctx.strokeStyle = "#2d4b7d"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(0, WATER_Y); ctx.lineTo(W, WATER_Y); ctx.stroke();
+
+    if (t > 15.5) {
+      ctx.fillStyle = `rgba(0,0,0,${Math.min(1, (t - 15.5) / 2.2)})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+}
+
+let scene = new Scene(), t = 0, last = performance.now();
+window.addEventListener("keydown", e => { if (e.key.toLowerCase() === "r") { scene = new Scene(); t = 0; } });
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  t += dt; if (t > DURATION) { scene = new Scene(); t = 0; }
+  scene.update(t, dt); scene.draw(t);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
